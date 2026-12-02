@@ -26,7 +26,7 @@ pub struct Stmt {
 pub fn translate(sql: &str, params: &[Json]) -> Result<Vec<Stmt>, String> {
     let tokens = Tokenizer::new(&BigQueryDialect, sql).tokenize().map_err(|e| e.to_string())?;
     let mut statements = Parser::new(&BigQueryDialect)
-        .with_tokens(requote(tokens))
+        .with_tokens(requote(tokens)?)
         .parse_statements()
         .map_err(|e| e.to_string())?;
     let mut rw = Rewriter { params, positional: 0 };
@@ -45,23 +45,39 @@ pub fn translate(sql: &str, params: &[Json]) -> Result<Vec<Stmt>, String> {
 /// `` `project.dataset.table` `` is one token in BigQuery; DuckDB wants `"project"."dataset"."table"`.
 /// The project part resolves because the database is attached under the project's name.
 ///
-/// GoogleSQL `0x1F` / `0X1F` is an INT64 literal; sqlparser reads `0x1F` as the hex string `X'1F'`
-/// (not GoogleSQL syntax) and `0X1F` as `0` followed by the word `X1F`. Both become decimal numbers.
+/// Integer literals are INT64 and out-of-range ones are errors, as in BigQuery. `0x1F` / `0X1F` are
+/// integers too; sqlparser reads `0x1F` as the hex string `X'1F'` (not GoogleSQL syntax) and `0X1F`
+/// as `0` followed by the word `X1F`. All become decimal numbers.
 /// https://cloud.google.com/bigquery/docs/reference/standard-sql/lexical#integer_literals
-fn requote(tokens: Vec<Token>) -> Vec<Token> {
-    let hex = |digits: &str| i128::from_str_radix(digits, 16).ok().map(|n| Token::Number(n.to_string(), false));
-    let mut out = Vec::with_capacity(tokens.len());
+fn requote(tokens: Vec<Token>) -> Result<Vec<Token>, String> {
+    let is_hex = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
     for t in tokens {
-        match t {
-            Token::HexStringLiteral(ref s) if hex(s).is_some() => out.extend(hex(s)),
-            Token::Word(ref w)
+        // An integer literal: (digits, radix, how BigQuery's error spells it).
+        let int = match &t {
+            Token::HexStringLiteral(d) if is_hex(d) => Some((d.clone(), 16, format!("0x{d}"))),
+            Token::Word(w)
                 if w.quote_style.is_none()
                     && matches!(out.last(), Some(Token::Number(z, false)) if z == "0")
-                    && w.value.strip_prefix('X').and_then(hex).is_some() =>
+                    && w.value.strip_prefix('X').is_some_and(is_hex) =>
             {
                 out.pop();
-                out.extend(w.value.strip_prefix('X').and_then(hex));
+                Some((w.value[1..].to_string(), 16, format!("0{}", w.value)))
             }
+            Token::Number(d, false) if d.bytes().all(|b| b.is_ascii_digit()) => Some((d.clone(), 10, d.clone())),
+            _ => None,
+        };
+        if let Some((digits, radix, text)) = int {
+            // The INT64 minimum is only reachable with a minus sign in front.
+            // shortcut: a binary minus (`x - 9223372036854775808`) gets that bound too; BigQuery rejects it.
+            let minus = matches!(out.iter().rev().find(|t| !matches!(t, Token::Whitespace(_))), Some(Token::Minus));
+            match u128::from_str_radix(&digits, radix) {
+                Ok(n) if n <= i64::MAX as u128 + minus as u128 => out.push(Token::Number(n.to_string(), false)),
+                _ => return Err(format!("Invalid {}integer literal: {text}", if radix == 16 { "hex " } else { "" })),
+            }
+            continue;
+        }
+        match t {
             Token::Word(w) if w.quote_style == Some('`') => {
                 for (i, part) in w.value.split('.').enumerate() {
                     if i > 0 {
@@ -73,7 +89,7 @@ fn requote(tokens: Vec<Token>) -> Vec<Token> {
             t => out.push(t),
         }
     }
-    out
+    Ok(out)
 }
 
 fn kind(s: &Statement) -> (&'static str, Option<(String, String)>) {
@@ -698,6 +714,19 @@ mod tests {
         assert_eq!(t("SELECT 1 FROM x WHERE id = 0xff"), "SELECT 1 AS f0_ FROM x WHERE id = 255");
         // A column named like X1F after a space is still a column.
         assert_eq!(t("SELECT 0 X1F FROM x"), "SELECT 0 AS X1F FROM x");
+        // INT64 bounds, as BigQuery checks them: the minimum needs its minus sign.
+        assert_eq!(
+            t("SELECT 0x7FFFFFFFFFFFFFFF, -0x8000000000000000, - 9223372036854775808 FROM x"),
+            "SELECT 9223372036854775807 AS f0_, -9223372036854775808 AS f1_, -9223372036854775808 AS f2_ FROM x"
+        );
+        for (sql, err) in [
+            ("SELECT 0x8000000000000000", "Invalid hex integer literal: 0x8000000000000000"),
+            ("SELECT 0X8000000000000000", "Invalid hex integer literal: 0X8000000000000000"),
+            ("SELECT 9223372036854775808", "Invalid integer literal: 9223372036854775808"),
+            ("SELECT 123456789012345678901234567890123456789012", "Invalid integer literal: 123456789012345678901234567890123456789012"),
+        ] {
+            assert_eq!(translate(sql, &[]).err().as_deref(), Some(err), "{sql}");
+        }
     }
 
     #[test]
