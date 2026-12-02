@@ -44,10 +44,24 @@ pub fn translate(sql: &str, params: &[Json]) -> Result<Vec<Stmt>, String> {
 
 /// `` `project.dataset.table` `` is one token in BigQuery; DuckDB wants `"project"."dataset"."table"`.
 /// The project part resolves because the database is attached under the project's name.
+///
+/// GoogleSQL `0x1F` / `0X1F` is an INT64 literal; sqlparser reads `0x1F` as the hex string `X'1F'`
+/// (not GoogleSQL syntax) and `0X1F` as `0` followed by the word `X1F`. Both become decimal numbers.
+/// https://cloud.google.com/bigquery/docs/reference/standard-sql/lexical#integer_literals
 fn requote(tokens: Vec<Token>) -> Vec<Token> {
+    let hex = |digits: &str| i128::from_str_radix(digits, 16).ok().map(|n| Token::Number(n.to_string(), false));
     let mut out = Vec::with_capacity(tokens.len());
     for t in tokens {
         match t {
+            Token::HexStringLiteral(ref s) if hex(s).is_some() => out.extend(hex(s)),
+            Token::Word(ref w)
+                if w.quote_style.is_none()
+                    && matches!(out.last(), Some(Token::Number(z, false)) if z == "0")
+                    && w.value.strip_prefix('X').and_then(hex).is_some() =>
+            {
+                out.pop();
+                out.extend(w.value.strip_prefix('X').and_then(hex));
+            }
             Token::Word(w) if w.quote_style == Some('`') => {
                 for (i, part) in w.value.split('.').enumerate() {
                     if i > 0 {
@@ -428,19 +442,14 @@ fn literal(ty: &Json, val: &Json) -> Result<String, String> {
 }
 
 /// The value of an INT64 literal or query parameter argument, as it prints after the rewrite:
-/// `2`, `+2`, `(2)`, `0x2` (sqlparser reads it as `X'2'`), or `CAST('2' AS BIGINT)` from `literal`.
-/// https://cloud.google.com/bigquery/docs/reference/standard-sql/lexical#integer_literals
+/// `2`, `+2`, `(2)`, `0x2` (already decimal, see `requote`), or `CAST('2' AS BIGINT)` from `literal`.
 fn int_literal(s: &str) -> Option<i64> {
     let mut s = s.trim();
     while let Some(inner) = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
         s = inner.trim();
     }
     s = s.strip_prefix("CAST('").and_then(|x| x.strip_suffix("' AS BIGINT)")).unwrap_or(s);
-    s = s.strip_prefix('+').map(str::trim).unwrap_or(s);
-    match s.strip_prefix("X'").and_then(|x| x.strip_suffix('\'')) {
-        Some(hex) => i64::from_str_radix(hex, 16).ok(),
-        None => s.parse().ok(),
-    }
+    s.strip_prefix('+').map(str::trim).unwrap_or(s).parse().ok()
 }
 
 fn args_of(f: &Function) -> Vec<String> {
@@ -628,7 +637,7 @@ mod tests {
             "SELECT quantile_disc(x, [0 / 2, 1 / 2, 2 / 2]) AS f0_ FROM e"
         );
         // Every INT64 literal spelling works for n.
-        for n in ["+2", "0x2", "(2)"] {
+        for n in ["+2", "0x2", "0X2", "(2)"] {
             assert_eq!(
                 t(&format!("SELECT APPROX_QUANTILES(x, {n}) FROM e")),
                 "SELECT quantile_disc(x, [0 / 2, 1 / 2, 2 / 2]) AS f0_ FROM e",
@@ -681,6 +690,14 @@ mod tests {
         assert_eq!(run(&format!("SELECT APPROX_QUANTILES(DISTINCT x, 2)[OFFSET(1)] {dup}")), [Some(6)]);
         // An empty group gives NULL with SAFE_OFFSET.
         assert_eq!(run(&format!("SELECT APPROX_QUANTILES(x, 100)[SAFE_OFFSET(50)] {xs} WHERE x > 10")), [None]);
+    }
+
+    #[test]
+    fn reads_hex_integer_literals() {
+        assert_eq!(t("SELECT 0x10, 0X1F, -0x2 FROM x"), "SELECT 16 AS f0_, 31 AS f1_, -2 AS f2_ FROM x");
+        assert_eq!(t("SELECT 1 FROM x WHERE id = 0xff"), "SELECT 1 AS f0_ FROM x WHERE id = 255");
+        // A column named like X1F after a space is still a column.
+        assert_eq!(t("SELECT 0 X1F FROM x"), "SELECT 0 AS X1F FROM x");
     }
 
     #[test]
