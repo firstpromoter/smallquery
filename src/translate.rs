@@ -339,13 +339,8 @@ impl Rewriter<'_> {
                 }
                 let distinct = if l.duplicate_treatment == Some(DuplicateTreatment::Distinct) { "DISTINCT " } else { "" };
                 let a = args_of(f);
-                // number is an INT64 literal or a query parameter, which `literal` already made `CAST('n' AS BIGINT)`.
-                let n = a.get(1).map(|n| {
-                    let n = n.trim();
-                    n.strip_prefix("CAST('").and_then(|s| s.strip_suffix("' AS BIGINT)")).unwrap_or(n)
-                });
                 // shortcut: n is capped at 100000 so one query cannot build a huge quantile list.
-                let n = n.and_then(|n| n.parse::<u32>().ok()).filter(|n| a.len() == 2 && (1..=100_000).contains(n));
+                let n = a.get(1).and_then(|n| int_literal(n)).filter(|n| a.len() == 2 && (1..=100_000).contains(n));
                 let Some(n) = n else {
                     return Err("smallquery: APPROX_QUANTILES needs a number of quantiles from 1 to 100000".into());
                 };
@@ -430,6 +425,22 @@ fn literal(ty: &Json, val: &Json) -> Result<String, String> {
         Json::String(s) => format!("CAST('{}' AS {})", s.replace('\'', "''"), duck_type(&t)),
         other => format!("CAST('{other}' AS {})", duck_type(&t)),
     })
+}
+
+/// The value of an INT64 literal or query parameter argument, as it prints after the rewrite:
+/// `2`, `+2`, `(2)`, `0x2` (sqlparser reads it as `X'2'`), or `CAST('2' AS BIGINT)` from `literal`.
+/// https://cloud.google.com/bigquery/docs/reference/standard-sql/lexical#integer_literals
+fn int_literal(s: &str) -> Option<i64> {
+    let mut s = s.trim();
+    while let Some(inner) = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+        s = inner.trim();
+    }
+    s = s.strip_prefix("CAST('").and_then(|x| x.strip_suffix("' AS BIGINT)")).unwrap_or(s);
+    s = s.strip_prefix('+').map(str::trim).unwrap_or(s);
+    match s.strip_prefix("X'").and_then(|x| x.strip_suffix('\'')) {
+        Some(hex) => i64::from_str_radix(hex, 16).ok(),
+        None => s.parse().ok(),
+    }
 }
 
 fn args_of(f: &Function) -> Vec<String> {
@@ -616,6 +627,14 @@ mod tests {
             t("SELECT APPROX_QUANTILES(x, 2 IGNORE NULLS) FROM e"),
             "SELECT quantile_disc(x, [0 / 2, 1 / 2, 2 / 2]) AS f0_ FROM e"
         );
+        // Every INT64 literal spelling works for n.
+        for n in ["+2", "0x2", "(2)"] {
+            assert_eq!(
+                t(&format!("SELECT APPROX_QUANTILES(x, {n}) FROM e")),
+                "SELECT quantile_disc(x, [0 / 2, 1 / 2, 2 / 2]) AS f0_ FROM e",
+                "{n}"
+            );
+        }
         let n = serde_json::json!([{"name": "n", "parameterType": {"type": "INT64"}, "parameterValue": {"value": "2"}}]);
         assert_eq!(
             translate("SELECT APPROX_QUANTILES(x, @n) FROM e", n.as_array().unwrap()).unwrap().remove(0).sql,
@@ -627,6 +646,7 @@ mod tests {
             "SELECT APPROX_QUANTILES(x, 2 WHERE x > 5) FROM e",
             "SELECT APPROX_QUANTILES(x, 2 WHERE x > 5 IGNORE NULLS) FROM e",
             "SELECT APPROX_QUANTILES(x, 0) FROM e",
+            "SELECT APPROX_QUANTILES(x, -2) FROM e",
             "SELECT APPROX_QUANTILES(x, 4000000000) FROM e",
         ] {
             assert!(translate(refused, &[]).is_err(), "{refused}");
