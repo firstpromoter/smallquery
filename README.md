@@ -65,7 +65,8 @@ TIMESTAMP is stored as DuckDB `TIMESTAMPTZ` (session in UTC), DATETIME as `TIMES
 - Load jobs, extract jobs, the Storage Read/Write gRPC APIs, routines (UDFs) and scripting (`DECLARE`/`SET`)
   are not implemented: the server answers `501` and logs the request.
 - `DATE_DIFF(..., WEEK)` uses ISO (Monday) weeks; BigQuery uses Sunday weeks.
-- `APPROX_QUANTILES` returns exact quantiles, refuses `RESPECT NULLS`, and takes at most 100000 quantiles.
+- `APPROX_QUANTILES` returns exact quantiles, takes at most 100000 quantiles, and refuses `RESPECT NULLS`
+  and `WHERE` (sqlparser cannot parse BigQuery's `n IGNORE NULLS WHERE c` order).
 - `insertAll` stores a wrongly typed value as NULL instead of returning `insertErrors`.
 - Timestamps nested inside arrays or structs come back as text, not epoch seconds.
 - Table `PATCH`/`PUT` (descriptions, labels, schema changes) are accepted and do nothing.

@@ -325,12 +325,12 @@ impl Rewriter<'_> {
                 if f.over.is_some() || f.filter.is_some() || !f.within_group.is_empty() {
                     return Err("smallquery: APPROX_QUANTILES takes no OVER, FILTER or WITHIN GROUP".into());
                 }
-                let mut filter = String::new();
                 for c in &l.clauses {
                     match c {
                         FunctionArgumentClause::IgnoreOrRespectNulls(NullTreatment::IgnoreNulls) => {}
-                        FunctionArgumentClause::Where(w) => filter = format!(" FILTER (WHERE {w})"),
                         // shortcut: RESPECT NULLS is refused (DuckDB quantiles skip NULLs); fix if a client needs it.
+                        // shortcut: WHERE is refused. BigQuery wants `n IGNORE NULLS WHERE c`, which sqlparser cannot
+                        // parse; the orders it does parse are invalid in BigQuery. Fix when sqlparser accepts it.
                         other => return Err(format!("smallquery: APPROX_QUANTILES with {other} is not supported")),
                     }
                 }
@@ -350,7 +350,7 @@ impl Rewriter<'_> {
                     return Err("smallquery: APPROX_QUANTILES needs a number of quantiles from 1 to 100000".into());
                 };
                 let qs: Vec<String> = (0..=n).map(|k| format!("{k} / {n}")).collect();
-                format!("quantile_disc({distinct}{}, [{}]){filter}", a[0], qs.join(", "))
+                format!("quantile_disc({distinct}{}, [{}])", a[0], qs.join(", "))
             }
             Expr::Function(f) => {
                 let name = f.name.to_string().to_uppercase();
@@ -613,8 +613,8 @@ mod tests {
             "SELECT quantile_disc(DISTINCT x, [0 / 2, 1 / 2, 2 / 2])[(1) + 1] AS m FROM e"
         );
         assert_eq!(
-            t("SELECT APPROX_QUANTILES(x, 2 WHERE x > 5) FROM e"),
-            "SELECT quantile_disc(x, [0 / 2, 1 / 2, 2 / 2]) FILTER (WHERE x > 5) AS f0_ FROM e"
+            t("SELECT APPROX_QUANTILES(x, 2 IGNORE NULLS) FROM e"),
+            "SELECT quantile_disc(x, [0 / 2, 1 / 2, 2 / 2]) AS f0_ FROM e"
         );
         let n = serde_json::json!([{"name": "n", "parameterType": {"type": "INT64"}, "parameterValue": {"value": "2"}}]);
         assert_eq!(
@@ -624,6 +624,8 @@ mod tests {
         for refused in [
             "SELECT APPROX_QUANTILES(x, 2 RESPECT NULLS) FROM e",
             "SELECT APPROX_QUANTILES(x, 2) OVER () FROM e",
+            "SELECT APPROX_QUANTILES(x, 2 WHERE x > 5) FROM e",
+            "SELECT APPROX_QUANTILES(x, 2 WHERE x > 5 IGNORE NULLS) FROM e",
             "SELECT APPROX_QUANTILES(x, 0) FROM e",
             "SELECT APPROX_QUANTILES(x, 4000000000) FROM e",
         ] {
@@ -657,8 +659,6 @@ mod tests {
         let dup = "FROM UNNEST([1, 1, 1, 4, 5, 6, 7, 8, 9, 10]) AS x";
         assert_eq!(run(&format!("SELECT APPROX_QUANTILES(x, 2)[OFFSET(1)] {dup}")), [Some(5)]);
         assert_eq!(run(&format!("SELECT APPROX_QUANTILES(DISTINCT x, 2)[OFFSET(1)] {dup}")), [Some(6)]);
-        // WHERE inside the call filters the input: [6, 8, 10].
-        assert_eq!(run(&format!("SELECT APPROX_QUANTILES(x, 2 WHERE x > 5)[OFFSET(1)] {xs}")), [Some(8)]);
         // An empty group gives NULL with SAFE_OFFSET.
         assert_eq!(run(&format!("SELECT APPROX_QUANTILES(x, 100)[SAFE_OFFSET(50)] {xs} WHERE x > 10")), [None]);
     }
