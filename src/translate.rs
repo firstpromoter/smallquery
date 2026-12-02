@@ -12,7 +12,7 @@ use sqlparser::ast::*;
 use sqlparser::dialect::{BigQueryDialect, DuckDbDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, Tokenizer, Word};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Word};
 
 use crate::types::{duck_type, quote};
 
@@ -24,9 +24,9 @@ pub struct Stmt {
 }
 
 pub fn translate(sql: &str, params: &[Json]) -> Result<Vec<Stmt>, String> {
-    let tokens = Tokenizer::new(&BigQueryDialect, sql).tokenize().map_err(|e| e.to_string())?;
+    let tokens = Tokenizer::new(&BigQueryDialect, sql).tokenize_with_location().map_err(|e| e.to_string())?;
     let mut statements = Parser::new(&BigQueryDialect)
-        .with_tokens(requote(tokens)?)
+        .with_tokens(requote(sql, tokens)?)
         .parse_statements()
         .map_err(|e| e.to_string())?;
     let mut rw = Rewriter { params, positional: 0 };
@@ -46,16 +46,22 @@ pub fn translate(sql: &str, params: &[Json]) -> Result<Vec<Stmt>, String> {
 /// The project part resolves because the database is attached under the project's name.
 ///
 /// Integer literals are INT64 and out-of-range ones are errors, as in BigQuery. `0x1F` / `0X1F` are
-/// integers too; sqlparser reads `0x1F` as the hex string `X'1F'` (not GoogleSQL syntax) and `0X1F`
-/// as `0` followed by the word `X1F`. All become decimal numbers.
+/// integers too; sqlparser reads `0x1F` as the hex string `X'1F'` and `0X1F` as `0` followed by the
+/// word `X1F`. All become decimal numbers. `X'1F'` written as such is not GoogleSQL and is refused.
 /// https://cloud.google.com/bigquery/docs/reference/standard-sql/lexical#integer_literals
-fn requote(tokens: Vec<Token>) -> Result<Vec<Token>, String> {
+fn requote(sql: &str, tokens: Vec<TokenWithSpan>) -> Result<Vec<Token>, String> {
     let is_hex = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_hexdigit());
+    // Whether the token at this span is spelled `0x...` in the query text.
+    let spelled_0x = |span: &sqlparser::tokenizer::Span| {
+        let line = sql.lines().nth((span.start.line as usize).saturating_sub(1)).unwrap_or_default();
+        line.chars().skip((span.start.column as usize).saturating_sub(1)).take(2).eq("0x".chars())
+    };
     let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
-    for t in tokens {
+    for TokenWithSpan { token: t, span } in tokens {
         // An integer literal: (digits, radix, how BigQuery's error spells it).
         let int = match &t {
-            Token::HexStringLiteral(d) if is_hex(d) => Some((d.clone(), 16, format!("0x{d}"))),
+            Token::HexStringLiteral(d) if is_hex(d) && spelled_0x(&span) => Some((d.clone(), 16, format!("0x{d}"))),
+            Token::HexStringLiteral(d) => return Err(format!("Syntax error: unexpected string literal '{d}' after X")),
             Token::Word(w)
                 if w.quote_style.is_none()
                     && matches!(out.last(), Some(Token::Number(z, false)) if z == "0")
@@ -714,6 +720,9 @@ mod tests {
         assert_eq!(t("SELECT 1 FROM x WHERE id = 0xff"), "SELECT 1 AS f0_ FROM x WHERE id = 255");
         // A column named like X1F after a space is still a column.
         assert_eq!(t("SELECT 0 X1F FROM x"), "SELECT 0 AS X1F FROM x");
+        // Only the 0x spelling is an integer; BigQuery has no X'...' literal. Works on later lines too.
+        assert!(translate("SELECT X'1F'", &[]).is_err());
+        assert_eq!(t("SELECT 1 AS a,\n  0x1F AS b FROM x"), "SELECT 1 AS a, 31 AS b FROM x");
         // INT64 bounds, as BigQuery checks them: the minimum needs its minus sign.
         assert_eq!(
             t("SELECT 0x7FFFFFFFFFFFFFFF, -0x8000000000000000, - 9223372036854775808 FROM x"),
