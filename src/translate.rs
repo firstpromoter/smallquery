@@ -57,6 +57,7 @@ fn requote(sql: &str, tokens: Vec<TokenWithSpan>) -> Result<Vec<Token>, String> 
         line.chars().skip((span.start.column as usize).saturating_sub(1)).take(2).eq("0x".chars())
     };
     let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
+    let mut after_int = false;
     for TokenWithSpan { token: t, span } in tokens {
         // An integer literal: (digits, radix, how BigQuery's error spells it).
         let int = match &t {
@@ -70,9 +71,14 @@ fn requote(sql: &str, tokens: Vec<TokenWithSpan>) -> Result<Vec<Token>, String> 
                 out.pop();
                 Some((w.value[1..].to_string(), 16, format!("0{}", w.value)))
             }
+            // `0x1g`, `12abc`: BigQuery wants whitespace between a literal and an alias.
+            Token::Word(_) | Token::Number(..) if after_int => {
+                return Err("Syntax error: Missing whitespace between literal and alias".into());
+            }
             Token::Number(d, false) if d.bytes().all(|b| b.is_ascii_digit()) => Some((d.clone(), 10, d.clone())),
             _ => None,
         };
+        after_int = int.is_some();
         if let Some((digits, radix, text)) = int {
             // The INT64 minimum is only reachable with a minus sign in front.
             // shortcut: a binary minus (`x - 9223372036854775808`) gets that bound too; BigQuery rejects it.
@@ -373,7 +379,11 @@ impl Rewriter<'_> {
                 if f.null_treatment == Some(NullTreatment::RespectNulls) {
                     return Err("smallquery: APPROX_QUANTILES with RESPECT NULLS is not supported".into());
                 }
-                let distinct = if l.duplicate_treatment == Some(DuplicateTreatment::Distinct) { "DISTINCT " } else { "" };
+                let distinct = match l.duplicate_treatment {
+                    Some(DuplicateTreatment::Distinct) => "DISTINCT ",
+                    Some(DuplicateTreatment::All) => return Err("smallquery: APPROX_QUANTILES takes DISTINCT, not ALL".into()),
+                    None => "",
+                };
                 let a = args_of(f);
                 // shortcut: n is capped at 100000 so one query cannot build a huge quantile list.
                 let n = a.get(1).and_then(|n| int_literal(n)).filter(|n| a.len() == 2 && (1..=100_000).contains(n));
@@ -673,6 +683,7 @@ mod tests {
         );
         for refused in [
             "SELECT APPROX_QUANTILES(x, 2 RESPECT NULLS) FROM e",
+            "SELECT APPROX_QUANTILES(ALL x, 2) FROM e",
             "SELECT APPROX_QUANTILES(x, 2) OVER () FROM e",
             "SELECT APPROX_QUANTILES(x, 2 WHERE x > 5) FROM e",
             "SELECT APPROX_QUANTILES(x, 2 WHERE x > 5 IGNORE NULLS) FROM e",
@@ -722,6 +733,16 @@ mod tests {
         assert_eq!(t("SELECT 0 X1F FROM x"), "SELECT 0 AS X1F FROM x");
         // Only the 0x spelling is an integer; BigQuery has no X'...' literal. Works on later lines too.
         assert!(translate("SELECT X'1F'", &[]).is_err());
+        // A literal running straight into a name is a typo, not `literal AS name`.
+        for typo in ["SELECT 0x1g", "SELECT 0X1g", "SELECT 0x1F2g FROM x", "SELECT 12abc"] {
+            assert!(translate(typo, &[]).is_err(), "{typo}");
+        }
+        assert_eq!(t("SELECT 0x1 g, 12 abc FROM x"), "SELECT 1 AS g, 12 AS abc FROM x");
+        // Digits in unquoted dashed project names stay as written.
+        for name in ["my-project-007", "my-project-123"] {
+            assert_eq!(t(&format!("SELECT a FROM {name}.d.t")), format!("SELECT a FROM {name}.d.t"));
+        }
+        assert_eq!(t("SELECT a-1, a - 0x1F FROM x"), "SELECT a - 1 AS f0_, a - 31 AS f1_ FROM x");
         assert_eq!(t("SELECT 1 AS a,\n  0x1F AS b FROM x"), "SELECT 1 AS a, 31 AS b FROM x");
         // INT64 bounds, as BigQuery checks them: the minimum needs its minus sign.
         assert_eq!(
