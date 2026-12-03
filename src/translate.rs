@@ -12,7 +12,7 @@ use sqlparser::ast::*;
 use sqlparser::dialect::{BigQueryDialect, DuckDbDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, Tokenizer, Word};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Word};
 
 use crate::types::{duck_type, quote};
 
@@ -24,9 +24,9 @@ pub struct Stmt {
 }
 
 pub fn translate(sql: &str, params: &[Json]) -> Result<Vec<Stmt>, String> {
-    let tokens = Tokenizer::new(&BigQueryDialect, sql).tokenize().map_err(|e| e.to_string())?;
+    let tokens = Tokenizer::new(&BigQueryDialect, sql).tokenize_with_location().map_err(|e| e.to_string())?;
     let mut statements = Parser::new(&BigQueryDialect)
-        .with_tokens(requote(tokens))
+        .with_tokens(requote(sql, tokens)?)
         .parse_statements()
         .map_err(|e| e.to_string())?;
     let mut rw = Rewriter { params, positional: 0 };
@@ -44,9 +44,51 @@ pub fn translate(sql: &str, params: &[Json]) -> Result<Vec<Stmt>, String> {
 
 /// `` `project.dataset.table` `` is one token in BigQuery; DuckDB wants `"project"."dataset"."table"`.
 /// The project part resolves because the database is attached under the project's name.
-fn requote(tokens: Vec<Token>) -> Vec<Token> {
-    let mut out = Vec::with_capacity(tokens.len());
-    for t in tokens {
+///
+/// Integer literals are INT64 and out-of-range ones are errors, as in BigQuery. `0x1F` / `0X1F` are
+/// integers too; sqlparser reads `0x1F` as the hex string `X'1F'` and `0X1F` as `0` followed by the
+/// word `X1F`. All become decimal numbers. `X'1F'` written as such is not GoogleSQL and is refused.
+/// https://cloud.google.com/bigquery/docs/reference/standard-sql/lexical#integer_literals
+fn requote(sql: &str, tokens: Vec<TokenWithSpan>) -> Result<Vec<Token>, String> {
+    let is_hex = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_hexdigit());
+    // Whether the token at this span is spelled `0x...` in the query text.
+    let spelled_0x = |span: &sqlparser::tokenizer::Span| {
+        let line = sql.lines().nth((span.start.line as usize).saturating_sub(1)).unwrap_or_default();
+        line.chars().skip((span.start.column as usize).saturating_sub(1)).take(2).eq("0x".chars())
+    };
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
+    let mut after_int = false;
+    for TokenWithSpan { token: t, span } in tokens {
+        // An integer literal: (digits, radix, how BigQuery's error spells it).
+        let int = match &t {
+            Token::HexStringLiteral(d) if is_hex(d) && spelled_0x(&span) => Some((d.clone(), 16, format!("0x{d}"))),
+            Token::HexStringLiteral(d) => return Err(format!("Syntax error: unexpected string literal '{d}' after X")),
+            Token::Word(w)
+                if w.quote_style.is_none()
+                    && matches!(out.last(), Some(Token::Number(z, false)) if z == "0")
+                    && w.value.strip_prefix('X').is_some_and(is_hex) =>
+            {
+                out.pop();
+                Some((w.value[1..].to_string(), 16, format!("0{}", w.value)))
+            }
+            // `0x1g`, `12abc`: BigQuery wants whitespace between a literal and an alias.
+            Token::Word(_) | Token::Number(..) if after_int => {
+                return Err("Syntax error: Missing whitespace between literal and alias".into());
+            }
+            Token::Number(d, false) if d.bytes().all(|b| b.is_ascii_digit()) => Some((d.clone(), 10, d.clone())),
+            _ => None,
+        };
+        after_int = int.is_some();
+        if let Some((digits, radix, text)) = int {
+            // The INT64 minimum is only reachable with a minus sign in front.
+            // shortcut: a binary minus (`x - 9223372036854775808`) gets that bound too; BigQuery rejects it.
+            let minus = matches!(out.iter().rev().find(|t| !matches!(t, Token::Whitespace(_))), Some(Token::Minus));
+            match u128::from_str_radix(&digits, radix) {
+                Ok(n) if n <= i64::MAX as u128 + minus as u128 => out.push(Token::Number(n.to_string(), false)),
+                _ => return Err(format!("Invalid {}integer literal: {text}", if radix == 16 { "hex " } else { "" })),
+            }
+            continue;
+        }
         match t {
             Token::Word(w) if w.quote_style == Some('`') => {
                 for (i, part) in w.value.split('.').enumerate() {
@@ -59,7 +101,7 @@ fn requote(tokens: Vec<Token>) -> Vec<Token> {
             t => out.push(t),
         }
     }
-    out
+    Ok(out)
 }
 
 fn kind(s: &Statement) -> (&'static str, Option<(String, String)>) {
@@ -316,6 +358,41 @@ impl Rewriter<'_> {
                     None => return Ok(None),
                 }
             }
+            Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("APPROX_QUANTILES") => {
+                // APPROX_QUANTILES([DISTINCT] x, n) -> quantile_disc([DISTINCT] x, [0 / n, 1 / n, ..., n / n]):
+                // n + 1 values of x's type, NULLs ignored, NULL for no rows. DuckDB's quantiles are
+                // exact and give the documented examples' results; `[OFFSET(k)]` then indexes the list.
+                // https://cloud.google.com/bigquery/docs/reference/standard-sql/aggregate_functions#approx_quantiles
+                let FunctionArguments::List(l) = &f.args else { return Ok(None) };
+                if f.over.is_some() || f.filter.is_some() || !f.within_group.is_empty() {
+                    return Err("smallquery: APPROX_QUANTILES takes no OVER, FILTER or WITHIN GROUP".into());
+                }
+                for c in &l.clauses {
+                    match c {
+                        FunctionArgumentClause::IgnoreOrRespectNulls(NullTreatment::IgnoreNulls) => {}
+                        // shortcut: RESPECT NULLS is refused (DuckDB quantiles skip NULLs); fix if a client needs it.
+                        // shortcut: WHERE is refused. BigQuery wants `n IGNORE NULLS WHERE c`, which sqlparser cannot
+                        // parse; the orders it does parse are invalid in BigQuery. Fix when sqlparser accepts it.
+                        other => return Err(format!("smallquery: APPROX_QUANTILES with {other} is not supported")),
+                    }
+                }
+                if f.null_treatment == Some(NullTreatment::RespectNulls) {
+                    return Err("smallquery: APPROX_QUANTILES with RESPECT NULLS is not supported".into());
+                }
+                let distinct = match l.duplicate_treatment {
+                    Some(DuplicateTreatment::Distinct) => "DISTINCT ",
+                    Some(DuplicateTreatment::All) => return Err("smallquery: APPROX_QUANTILES takes DISTINCT, not ALL".into()),
+                    None => "",
+                };
+                let a = args_of(f);
+                // shortcut: n is capped at 100000 so one query cannot build a huge quantile list.
+                let n = a.get(1).and_then(|n| int_literal(n)).filter(|n| a.len() == 2 && (1..=100_000).contains(n));
+                let Some(n) = n else {
+                    return Err("smallquery: APPROX_QUANTILES needs a number of quantiles from 1 to 100000".into());
+                };
+                let qs: Vec<String> = (0..=n).map(|k| format!("{k} / {n}")).collect();
+                format!("quantile_disc({distinct}{}, [{}])", a[0], qs.join(", "))
+            }
             Expr::Function(f) => {
                 let name = f.name.to_string().to_uppercase();
                 match function(&name, &args_of(f))? {
@@ -394,6 +471,17 @@ fn literal(ty: &Json, val: &Json) -> Result<String, String> {
         Json::String(s) => format!("CAST('{}' AS {})", s.replace('\'', "''"), duck_type(&t)),
         other => format!("CAST('{other}' AS {})", duck_type(&t)),
     })
+}
+
+/// The value of an INT64 literal or query parameter argument, as it prints after the rewrite:
+/// `2`, `+2`, `(2)`, `0x2` (already decimal, see `requote`), or `CAST('2' AS BIGINT)` from `literal`.
+fn int_literal(s: &str) -> Option<i64> {
+    let mut s = s.trim();
+    while let Some(inner) = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+        s = inner.trim();
+    }
+    s = s.strip_prefix("CAST('").and_then(|x| x.strip_suffix("' AS BIGINT)")).unwrap_or(s);
+    s.strip_prefix('+').map(str::trim).unwrap_or(s).parse().ok()
 }
 
 fn args_of(f: &Function) -> Vec<String> {
@@ -564,6 +652,111 @@ mod tests {
         assert_eq!(s.statement_type, "CREATE_TABLE_AS_SELECT");
         assert_eq!(s.target, Some(("d".into(), "t".into())));
         assert!(!s.sql.to_uppercase().contains("PARTITION"), "{}", s.sql);
+    }
+
+    #[test]
+    fn rewrites_approx_quantiles() {
+        assert_eq!(
+            t("SELECT APPROX_QUANTILES(x, 4) FROM e"),
+            "SELECT quantile_disc(x, [0 / 4, 1 / 4, 2 / 4, 3 / 4, 4 / 4]) AS f0_ FROM e"
+        );
+        assert_eq!(
+            t("SELECT APPROX_QUANTILES(DISTINCT x, 2)[SAFE_OFFSET(1)] AS m FROM e"),
+            "SELECT quantile_disc(DISTINCT x, [0 / 2, 1 / 2, 2 / 2])[(1) + 1] AS m FROM e"
+        );
+        assert_eq!(
+            t("SELECT APPROX_QUANTILES(x, 2 IGNORE NULLS) FROM e"),
+            "SELECT quantile_disc(x, [0 / 2, 1 / 2, 2 / 2]) AS f0_ FROM e"
+        );
+        // Every INT64 literal spelling works for n.
+        for n in ["+2", "0x2", "0X2", "(2)"] {
+            assert_eq!(
+                t(&format!("SELECT APPROX_QUANTILES(x, {n}) FROM e")),
+                "SELECT quantile_disc(x, [0 / 2, 1 / 2, 2 / 2]) AS f0_ FROM e",
+                "{n}"
+            );
+        }
+        let n = serde_json::json!([{"name": "n", "parameterType": {"type": "INT64"}, "parameterValue": {"value": "2"}}]);
+        assert_eq!(
+            translate("SELECT APPROX_QUANTILES(x, @n) FROM e", n.as_array().unwrap()).unwrap().remove(0).sql,
+            "SELECT quantile_disc(x, [0 / 2, 1 / 2, 2 / 2]) AS f0_ FROM e"
+        );
+        for refused in [
+            "SELECT APPROX_QUANTILES(x, 2 RESPECT NULLS) FROM e",
+            "SELECT APPROX_QUANTILES(ALL x, 2) FROM e",
+            "SELECT APPROX_QUANTILES(x, 2) OVER () FROM e",
+            "SELECT APPROX_QUANTILES(x, 2 WHERE x > 5) FROM e",
+            "SELECT APPROX_QUANTILES(x, 2 WHERE x > 5 IGNORE NULLS) FROM e",
+            "SELECT APPROX_QUANTILES(x, 0) FROM e",
+            "SELECT APPROX_QUANTILES(x, -2) FROM e",
+            "SELECT APPROX_QUANTILES(x, 4000000000) FROM e",
+        ] {
+            assert!(translate(refused, &[]).is_err(), "{refused}");
+        }
+    }
+
+    /// Runs the translated SQL in DuckDB and returns the first column of each row.
+    fn run(sql: &str) -> Vec<Option<i64>> {
+        let db = duckdb::Connection::open_in_memory().unwrap();
+        let mut stmt = db.prepare(&t(sql)).unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, Option<i64>>(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn approx_quantiles_match_bigquery() {
+        let xs = "FROM UNNEST([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) AS x";
+        // Median and 90th percentile; INT64 in, INT64 out.
+        assert_eq!(run(&format!("SELECT APPROX_QUANTILES(x, 100)[SAFE_OFFSET(50)] {xs}")), [Some(5)]);
+        assert_eq!(run(&format!("SELECT APPROX_QUANTILES(x, 100)[OFFSET(90)] {xs}")), [Some(9)]);
+        // ORDINAL is 1-based: [ORDINAL(1)] is the minimum, [ORDINAL(n + 1)] the maximum.
+        assert_eq!(run(&format!("SELECT APPROX_QUANTILES(x, 4)[ORDINAL(1)] {xs}")), [Some(1)]);
+        assert_eq!(run(&format!("SELECT APPROX_QUANTILES(x, 4)[SAFE_ORDINAL(5)] {xs}")), [Some(10)]);
+        // NULLs are ignored.
+        assert_eq!(
+            run("SELECT APPROX_QUANTILES(x, 2)[OFFSET(1)] FROM UNNEST([NULL, NULL, 1, 2, 3]) AS x"),
+            [Some(2)]
+        );
+        // The BigQuery docs' examples: [1, 5, 10], and [1, 6, 10] with DISTINCT.
+        let dup = "FROM UNNEST([1, 1, 1, 4, 5, 6, 7, 8, 9, 10]) AS x";
+        assert_eq!(run(&format!("SELECT APPROX_QUANTILES(x, 2)[OFFSET(1)] {dup}")), [Some(5)]);
+        assert_eq!(run(&format!("SELECT APPROX_QUANTILES(DISTINCT x, 2)[OFFSET(1)] {dup}")), [Some(6)]);
+        // An empty group gives NULL with SAFE_OFFSET.
+        assert_eq!(run(&format!("SELECT APPROX_QUANTILES(x, 100)[SAFE_OFFSET(50)] {xs} WHERE x > 10")), [None]);
+    }
+
+    #[test]
+    fn reads_hex_integer_literals() {
+        assert_eq!(t("SELECT 0x10, 0X1F, -0x2 FROM x"), "SELECT 16 AS f0_, 31 AS f1_, -2 AS f2_ FROM x");
+        assert_eq!(t("SELECT 1 FROM x WHERE id = 0xff"), "SELECT 1 AS f0_ FROM x WHERE id = 255");
+        // A column named like X1F after a space is still a column.
+        assert_eq!(t("SELECT 0 X1F FROM x"), "SELECT 0 AS X1F FROM x");
+        // Only the 0x spelling is an integer; BigQuery has no X'...' literal. Works on later lines too.
+        assert!(translate("SELECT X'1F'", &[]).is_err());
+        // A literal running straight into a name is a typo, not `literal AS name`.
+        for typo in ["SELECT 0x1g", "SELECT 0X1g", "SELECT 0x1F2g FROM x", "SELECT 12abc"] {
+            assert!(translate(typo, &[]).is_err(), "{typo}");
+        }
+        assert_eq!(t("SELECT 0x1 g, 12 abc FROM x"), "SELECT 1 AS g, 12 AS abc FROM x");
+        // Digits in unquoted dashed project names stay as written.
+        for name in ["my-project-007", "my-project-123"] {
+            assert_eq!(t(&format!("SELECT a FROM {name}.d.t")), format!("SELECT a FROM {name}.d.t"));
+        }
+        assert_eq!(t("SELECT a-1, a - 0x1F FROM x"), "SELECT a - 1 AS f0_, a - 31 AS f1_ FROM x");
+        assert_eq!(t("SELECT 1 AS a,\n  0x1F AS b FROM x"), "SELECT 1 AS a, 31 AS b FROM x");
+        // INT64 bounds, as BigQuery checks them: the minimum needs its minus sign.
+        assert_eq!(
+            t("SELECT 0x7FFFFFFFFFFFFFFF, -0x8000000000000000, - 9223372036854775808 FROM x"),
+            "SELECT 9223372036854775807 AS f0_, -9223372036854775808 AS f1_, -9223372036854775808 AS f2_ FROM x"
+        );
+        for (sql, err) in [
+            ("SELECT 0x8000000000000000", "Invalid hex integer literal: 0x8000000000000000"),
+            ("SELECT 0X8000000000000000", "Invalid hex integer literal: 0X8000000000000000"),
+            ("SELECT 9223372036854775808", "Invalid integer literal: 9223372036854775808"),
+            ("SELECT 123456789012345678901234567890123456789012", "Invalid integer literal: 123456789012345678901234567890123456789012"),
+        ] {
+            assert_eq!(translate(sql, &[]).err().as_deref(), Some(err), "{sql}");
+        }
     }
 
     #[test]
