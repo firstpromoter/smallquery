@@ -294,6 +294,13 @@ impl Inner {
                 "SELECT" => {
                     let sql = format!("CREATE OR REPLACE TABLE {ANON}.{} AS {}", quote(&job.id), s.sql);
                     self.db.execute_batch(&sql).map_err(|e| e.to_string())?;
+                    // DuckDB widens to HUGEINT (`SUM` of BIGINT, `-x` when x can be the INT64 minimum);
+                    // narrowing to INT64 fails out-of-range values the way BigQuery's int64 overflow does.
+                    let (_, cols) = self.table(ANON, &job.id).unwrap_or_default();
+                    for (c, _) in cols.iter().filter(|(_, ty)| matches!(ty.as_str(), "HUGEINT" | "UBIGINT" | "UHUGEINT")) {
+                        let alter = format!("ALTER TABLE {ANON}.{} ALTER {} TYPE BIGINT", quote(&job.id), quote(c));
+                        self.db.execute_batch(&alter).map_err(|e| e.to_string())?;
+                    }
                     job.dest = Some((ANON.into(), job.id.clone()));
                 }
                 "INSERT" | "UPDATE" | "DELETE" | "MERGE" => {
