@@ -68,6 +68,7 @@ TIMESTAMP is stored as DuckDB `TIMESTAMPTZ` (session in UTC), DATETIME as `TIMES
 - `x - 9223372036854775808` is accepted; BigQuery allows that literal only after a unary minus.
 - `APPROX_QUANTILES` returns exact quantiles, takes at most 100000 quantiles, and refuses `RESPECT NULLS`
   and `WHERE` (sqlparser cannot parse BigQuery's `n IGNORE NULLS WHERE c` order).
+- `CREATE TABLE t (col type NOT NULL, ...) AS SELECT` drops the column constraints: a NULL is stored, not refused.
 - `insertAll` stores a wrongly typed value as NULL instead of returning `insertErrors`.
 - Timestamps nested inside arrays or structs come back as text, not epoch seconds.
 - Table `PATCH`/`PUT` (descriptions, labels, schema changes) are accepted and do nothing.

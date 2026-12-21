@@ -157,9 +157,15 @@ impl VisitorMut for Rewriter<'_> {
     }
 
     fn post_visit_value(&mut self, v: &mut ValueWithSpan) -> ControlFlow<String> {
-        // GoogleSQL "..." and '''...''' / """...""" are strings; in DuckDB "..." is an identifier.
-        if let Value::DoubleQuotedString(s) | Value::TripleDoubleQuotedString(s) | Value::TripleSingleQuotedString(s) =
-            &v.value
+        // GoogleSQL "..." and '''...''' / """...""" are strings; in DuckDB "..." is an identifier. Raw strings
+        // (R'...') keep backslashes as written, as every DuckDB '...' string does.
+        if let Value::DoubleQuotedString(s)
+        | Value::TripleDoubleQuotedString(s)
+        | Value::TripleSingleQuotedString(s)
+        | Value::SingleQuotedRawStringLiteral(s)
+        | Value::DoubleQuotedRawStringLiteral(s)
+        | Value::TripleSingleQuotedRawStringLiteral(s)
+        | Value::TripleDoubleQuotedRawStringLiteral(s) = &v.value
         {
             v.value = Value::SingleQuotedString(s.clone());
         }
@@ -249,6 +255,20 @@ impl VisitorMut for Rewriter<'_> {
                 for c in &mut ct.columns {
                     c.data_type = custom_type(&c.data_type);
                     c.options.retain(|o| !matches!(o.option, ColumnOption::Options(_)));
+                }
+                // `CREATE TABLE t (a INT64, ...) AS SELECT` (dbt's enforced contracts) names and types the query's
+                // columns by position; DuckDB refuses a column list with AS, so the query casts them instead.
+                // shortcut: NOT NULL and other column constraints are dropped, until a client relies on the error.
+                if let (Some(q), false) = (&ct.query, ct.columns.is_empty()) {
+                    let names: Vec<String> = ct.columns.iter().map(|c| c.name.to_string()).collect();
+                    let casts: Vec<String> =
+                        ct.columns.iter().map(|c| format!("CAST({0} AS {1}) AS {0}", c.name, c.data_type)).collect();
+                    let sql = format!("SELECT {} FROM ({q}) AS _ctas({})", casts.join(", "), names.join(", "));
+                    match Parser::new(&DuckDbDialect).try_with_sql(&sql).and_then(|mut p| p.parse_query()) {
+                        Ok(query) => ct.query = Some(query),
+                        Err(e) => return ControlFlow::Break(format!("smallquery: bad rewrite `{sql}`: {e}")),
+                    }
+                    ct.columns.clear();
                 }
             }
             Statement::CreateView(v) => v.options = CreateTableOptions::None,
@@ -518,6 +538,11 @@ fn function(name: &str, a: &[String]) -> Result<Option<String>, String> {
         ("DATETIME_DIFF" | "TIMESTAMP_DIFF", 3) => format!("date_sub('{}', {}, {})", part(&a[2]), a[1], a[0]),
         ("DATE_TRUNC", 2) => format!("CAST({} AS DATE)", trunc(&a[0], &a[1])?),
         ("DATETIME_TRUNC" | "TIMESTAMP_TRUNC", 2) => trunc(&a[0], &a[1])?,
+        // https://cloud.google.com/bigquery/docs/reference/standard-sql/net_functions#nethost
+        ("NET.HOST", 1) => format!(
+            r"NULLIF(regexp_extract(trim({}), '^(?:(?:[A-Za-z][A-Za-z0-9+.\-]*:)?//)?(?:[^@/?#]*@)?(\[[^\]]*\]|[^:/?#]*)', 1), '')",
+            a[0]
+        ),
         ("LAST_DAY", 1) => format!("last_day({})", a[0]),
         ("CURRENT_DATE", 0) => "current_date".into(),
         ("CURRENT_TIMESTAMP", 0) => "get_current_timestamp()".into(),
@@ -653,6 +678,47 @@ mod tests {
             "SELECT c.id FROM events changes CROSS JOIN (SELECT unnest(changes.items) AS \"c\") AS \"_unnest_c\""
         );
         assert_eq!(t("SELECT changes FROM events"), "SELECT changes FROM events");
+    }
+
+    #[test]
+    fn reads_raw_strings() {
+        assert_eq!(
+            t(r#"SELECT REGEXP_REPLACE(host, R'^www\.', ''), r"a\d", R'''it's''' FROM x"#),
+            r"SELECT REGEXP_REPLACE(host, '^www\.', '') AS f0_, 'a\d' AS f1_, 'it''s' AS f2_ FROM x"
+        );
+    }
+
+    #[test]
+    fn net_host_matches_bigquery() {
+        // The examples in BigQuery's NET.HOST documentation.
+        let db = duckdb::Connection::open_in_memory().unwrap();
+        let host = |url: &str| -> Option<String> {
+            db.query_row(&t(&format!("SELECT NET.HOST('{url}')")), [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(host(""), None);
+        assert_eq!(host("http://abc.xyz").as_deref(), Some("abc.xyz"));
+        assert_eq!(host("//user:password@a.b:80/path?query").as_deref(), Some("a.b"));
+        assert_eq!(host("https://[::1]:80").as_deref(), Some("[::1]"));
+        assert_eq!(host("http://例子.卷筒纸.中国").as_deref(), Some("例子.卷筒纸.中国"));
+        assert_eq!(host("    www.Example.Co.UK    ").as_deref(), Some("www.Example.Co.UK"));
+        assert_eq!(host("mailto:?to=&subject=&body=").as_deref(), Some("mailto"));
+    }
+
+    #[test]
+    fn casts_a_ctas_column_list() {
+        let s = translate("CREATE OR REPLACE TABLE d.t (id INT64 NOT NULL, name STRING) AS (SELECT 1 AS x, 'a' AS y)", &[])
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            s.sql,
+            "CREATE OR REPLACE TABLE d.t AS SELECT CAST(id AS BIGINT) AS id, CAST(name AS VARCHAR) AS name FROM ((SELECT 1 AS x, 'a' AS y)) AS _ctas (id, name)"
+        );
+        assert_eq!(s.statement_type, "CREATE_TABLE_AS_SELECT");
+        let db = duckdb::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE SCHEMA d").unwrap();
+        db.execute_batch(&s.sql).unwrap();
+        let row: (i64, String) = db.query_row("SELECT id, name FROM d.t", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(row, (1, "a".into()));
     }
 
     #[test]
