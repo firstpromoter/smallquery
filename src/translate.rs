@@ -98,6 +98,9 @@ fn requote(sql: &str, tokens: Vec<TokenWithSpan>) -> Result<Vec<Token>, String> 
                     out.push(Token::Word(Word { value: part.into(), quote_style: Some('"'), keyword: Keyword::NoKeyword }));
                 }
             }
+            // sqlparser reads `CHANGES` after any table as Snowflake's change-tracking clause, so a table aliased
+            // `changes` fails to parse. GoogleSQL has no such clause: there it is a plain name.
+            Token::Word(w) if w.keyword == Keyword::CHANGES => out.push(Token::Word(Word { keyword: Keyword::NoKeyword, ..w })),
             t => out.push(t),
         }
     }
@@ -639,6 +642,17 @@ mod tests {
             t("SELECT item, i FROM e CROSS JOIN UNNEST(e.items) AS item WITH OFFSET AS i"),
             "SELECT item, i FROM e CROSS JOIN (SELECT unnest(e.items) AS \"item\", generate_subscripts(e.items, 1) - 1 AS \"i\") AS \"_unnest_item\""
         );
+    }
+
+    #[test]
+    fn reads_changes_as_a_name() {
+        // BigQuery has no CHANGES clause; sqlparser reads one after any table for Snowflake.
+        assert_eq!(t("SELECT changes.id FROM events changes"), "SELECT changes.id FROM events changes");
+        assert_eq!(
+            t("SELECT c.id FROM events changes CROSS JOIN UNNEST(changes.items) AS c"),
+            "SELECT c.id FROM events changes CROSS JOIN (SELECT unnest(changes.items) AS \"c\") AS \"_unnest_c\""
+        );
+        assert_eq!(t("SELECT changes FROM events"), "SELECT changes FROM events");
     }
 
     #[test]
