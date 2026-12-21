@@ -555,6 +555,8 @@ fn function(name: &str, a: &[String]) -> Result<Option<String>, String> {
         ("UNIX_MILLIS", 1) => format!("epoch_ms({})", a[0]),
         ("UNIX_MICROS", 1) => format!("epoch_us({})", a[0]),
         ("TIMESTAMP_SECONDS", 1) => format!("to_timestamp({})", a[0]),
+        ("TIMESTAMP_MILLIS", 1) => format!("CAST(make_timestamp(({}) * 1000) AS TIMESTAMPTZ)", a[0]),
+        ("TIMESTAMP_MICROS", 1) => format!("CAST(make_timestamp({}) AS TIMESTAMPTZ)", a[0]),
         ("GENERATE_DATE_ARRAY", 2 | 3) => format!(
             "CAST(generate_series(CAST({} AS DATE), CAST({} AS DATE), {}) AS DATE[])",
             a[0],
@@ -575,6 +577,8 @@ fn function(name: &str, a: &[String]) -> Result<Option<String>, String> {
         ("JSON_QUERY_ARRAY" | "JSON_EXTRACT_ARRAY", 1 | 2) => {
             format!("CAST(json_extract({}, {}) AS JSON[])", a[0], arg(1, "'$'"))
         }
+        // shortcut: PARSE_JSON's wide_number_mode argument is ignored; DuckDB keeps numbers as written.
+        ("PARSE_JSON", 1 | 2) => format!("CAST({} AS JSON)", a[0]),
         ("TO_JSON_STRING", 1) => format!("CAST(to_json({}) AS VARCHAR)", a[0]),
         ("REGEXP_CONTAINS", 2) => format!("regexp_matches({}, {})", a[0], a[1]),
         ("GENERATE_UUID", 0) => "CAST(uuid() AS VARCHAR)".into(),
@@ -719,6 +723,24 @@ mod tests {
         db.execute_batch(&s.sql).unwrap();
         let row: (i64, String) = db.query_row("SELECT id, name FROM d.t", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(row, (1, "a".into()));
+    }
+
+    #[test]
+    fn reads_epoch_milliseconds_and_microseconds() {
+        let db = duckdb::Connection::open_in_memory().unwrap();
+        let text = |sql: &str| -> String {
+            db.query_row(&format!("SELECT strftime(({}), '%Y-%m-%d %H:%M:%S.%f')", t(sql).trim_start_matches("SELECT ").trim_end_matches(" AS f0_")), [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(text("SELECT TIMESTAMP_MILLIS(1230219000123)"), "2008-12-25 15:30:00.123000");
+        assert_eq!(text("SELECT TIMESTAMP_MICROS(1230219000123456)"), "2008-12-25 15:30:00.123456");
+    }
+
+    #[test]
+    fn parses_json() {
+        assert_eq!(t("SELECT PARSE_JSON('{\"a\": 70}')"), "SELECT CAST('{\"a\": 70}' AS JSON) AS f0_");
+        let db = duckdb::Connection::open_in_memory().unwrap();
+        let sql = t("SELECT JSON_VALUE(PARSE_JSON('{\"a\": 70}'), '$.a')");
+        assert_eq!(db.query_row(&sql, [], |r| r.get::<_, String>(0)).unwrap(), "70");
     }
 
     #[test]
