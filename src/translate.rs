@@ -258,17 +258,35 @@ impl VisitorMut for Rewriter<'_> {
                 }
                 // `CREATE TABLE t (a INT64, ...) AS SELECT` (dbt's enforced contracts) names and types the query's
                 // columns by position; DuckDB refuses a column list with AS, so the query casts them instead.
-                // shortcut: NOT NULL and other column constraints are dropped, until a client relies on the error.
-                if let (Some(q), false) = (&ct.query, ct.columns.is_empty()) {
-                    let names: Vec<String> = ct.columns.iter().map(|c| c.name.to_string()).collect();
-                    let casts: Vec<String> =
-                        ct.columns.iter().map(|c| format!("CAST({0} AS {1}) AS {0}", c.name, c.data_type)).collect();
-                    let sql = format!("SELECT {} FROM ({q}) AS _ctas({})", casts.join(", "), names.join(", "));
-                    match Parser::new(&DuckDbDialect).try_with_sql(&sql).and_then(|mut p| p.parse_query()) {
-                        Ok(query) => ct.query = Some(query),
-                        Err(e) => return ControlFlow::Break(format!("smallquery: bad rewrite `{sql}`: {e}")),
+                // shortcut: constraints and defaults are dropped, until a client relies on them.
+                let listed = !ct.columns.is_empty();
+                if let Some(q) = ct.query.take_if(|_| listed) {
+                    let mut seen = std::collections::HashSet::new();
+                    if let Some(c) = ct.columns.iter().find(|c| !seen.insert(c.name.value.to_lowercase())) {
+                        return ControlFlow::Break(format!("Duplicate column name {} in CREATE TABLE", c.name.value));
                     }
+                    // Quoted, because DuckDB reserves words BigQuery doesn't (`offset`). The empty UNION ALL branch names
+                    // the columns and makes DuckDB refuse a query with more or fewer of them, as BigQuery does.
+                    let (casts, names): (Vec<String>, Vec<String>) = ct
+                        .columns
+                        .iter()
+                        .map(|c| (quote(&c.name.value), &c.data_type))
+                        .map(|(n, ty)| (format!("CAST({n} AS {ty}) AS {n}"), format!("NULL AS {n}")))
+                        .unzip();
+                    let sql = format!(
+                        "WITH _ctas_query AS (SELECT 1), _ctas AS (SELECT {} WHERE false UNION ALL SELECT * FROM _ctas_query) SELECT {} FROM _ctas",
+                        names.join(", "),
+                        casts.join(", ")
+                    );
+                    let mut query = match Parser::new(&DuckDbDialect).try_with_sql(&sql).and_then(|mut p| p.parse_query()) {
+                        Ok(query) => query,
+                        Err(e) => return ControlFlow::Break(format!("smallquery: bad rewrite `{sql}`: {e}")),
+                    };
+                    // The query goes in as parsed: DuckDbDialect cannot read back everything it prints as.
+                    query.with.as_mut().expect("the template has a WITH").cte_tables[0].query = q;
+                    ct.query = Some(query);
                     ct.columns.clear();
+                    ct.constraints.clear();
                 }
             }
             Statement::CreateView(v) => v.options = CreateTableOptions::None,
@@ -715,7 +733,7 @@ mod tests {
             .remove(0);
         assert_eq!(
             s.sql,
-            "CREATE OR REPLACE TABLE d.t AS SELECT CAST(id AS BIGINT) AS id, CAST(name AS VARCHAR) AS name FROM ((SELECT 1 AS x, 'a' AS y)) AS _ctas (id, name)"
+            "CREATE OR REPLACE TABLE d.t AS WITH _ctas_query AS ((SELECT 1 AS x, 'a' AS y)), _ctas AS (SELECT NULL AS \"id\", NULL AS \"name\" WHERE false UNION ALL SELECT * FROM _ctas_query) SELECT CAST(\"id\" AS BIGINT) AS \"id\", CAST(\"name\" AS VARCHAR) AS \"name\" FROM _ctas"
         );
         assert_eq!(s.statement_type, "CREATE_TABLE_AS_SELECT");
         let db = duckdb::Connection::open_in_memory().unwrap();
@@ -723,6 +741,27 @@ mod tests {
         db.execute_batch(&s.sql).unwrap();
         let row: (i64, String) = db.query_row("SELECT id, name FROM d.t", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(row, (1, "a".into()));
+        // A column list longer or shorter than the query's is an error, not a table with columns missing.
+        for sql in ["CREATE TABLE d.u (a INT64) AS SELECT 1, 'x'", "CREATE TABLE d.u (a INT64, b INT64) AS SELECT 1"] {
+            assert!(db.execute_batch(&t(sql)).unwrap_err().to_string().contains("same number of result columns"));
+        }
+        assert!(translate("CREATE TABLE d.u (a INT64, A INT64) AS SELECT 1, 2", &[]).err().unwrap().contains("Duplicate column"));
+        // A table constraint, and a query DuckDbDialect cannot parse back once printed.
+        db.execute_batch(&t(
+            "CREATE TABLE d.w (a INT64, PRIMARY KEY (a) NOT ENFORCED) AS SELECT LAST_VALUE(id IGNORE NULLS) OVER (ORDER BY id) FROM d.t",
+        ))
+        .unwrap();
+        // Names DuckDB reserves and BigQuery doesn't, and a query with its own WITH, ORDER BY and struct column.
+        db.execute_batch(&t(
+            "CREATE TABLE d.v (offset INT64, `my col` DATE, s STRUCT<x INT64>) AS WITH q AS (SELECT 2 AS n UNION ALL SELECT 1) SELECT n, '2026-01-02', STRUCT(n AS x) FROM q ORDER BY n LIMIT 1",
+        ))
+        .unwrap();
+        let row: (i64, String, i64) = db
+            .query_row("SELECT \"offset\", CAST(\"my col\" AS VARCHAR), s.x FROM d.v", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(row, (1, "2026-01-02".into(), 1));
     }
 
     #[test]
