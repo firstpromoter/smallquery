@@ -68,6 +68,11 @@ TIMESTAMP is stored as DuckDB `TIMESTAMPTZ` (session in UTC), DATETIME as `TIMES
 - `x - 9223372036854775808` is accepted; BigQuery allows that literal only after a unary minus.
 - `APPROX_QUANTILES` returns exact quantiles, takes at most 100000 quantiles, and refuses `RESPECT NULLS`
   and `WHERE` (sqlparser cannot parse BigQuery's `n IGNORE NULLS WHERE c` order).
+- `CREATE TABLE t (col type NOT NULL, ...) AS SELECT` drops constraints and defaults: a NULL is stored, not refused.
+- Casting a `STRUCT` to another `STRUCT` type (also through such a column list) matches fields by name; BigQuery
+  matches them by position.
+- `PARSE_JSON` ignores `wide_number_mode`: numbers are kept as written, where BigQuery's default `exact` refuses one
+  it cannot store without losing precision and `round` rounds it.
 - `insertAll` stores a wrongly typed value as NULL instead of returning `insertErrors`.
 - Timestamps nested inside arrays or structs come back as text, not epoch seconds.
 - Table `PATCH`/`PUT` (descriptions, labels, schema changes) are accepted and do nothing.

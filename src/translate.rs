@@ -98,6 +98,9 @@ fn requote(sql: &str, tokens: Vec<TokenWithSpan>) -> Result<Vec<Token>, String> 
                     out.push(Token::Word(Word { value: part.into(), quote_style: Some('"'), keyword: Keyword::NoKeyword }));
                 }
             }
+            // sqlparser reads `CHANGES` after any table as Snowflake's change-tracking clause, so a table aliased
+            // `changes` fails to parse. GoogleSQL has no such clause: there it is a plain name.
+            Token::Word(w) if w.keyword == Keyword::CHANGES => out.push(Token::Word(Word { keyword: Keyword::NoKeyword, ..w })),
             t => out.push(t),
         }
     }
@@ -154,9 +157,15 @@ impl VisitorMut for Rewriter<'_> {
     }
 
     fn post_visit_value(&mut self, v: &mut ValueWithSpan) -> ControlFlow<String> {
-        // GoogleSQL "..." and '''...''' / """...""" are strings; in DuckDB "..." is an identifier.
-        if let Value::DoubleQuotedString(s) | Value::TripleDoubleQuotedString(s) | Value::TripleSingleQuotedString(s) =
-            &v.value
+        // GoogleSQL "..." and '''...''' / """...""" are strings; in DuckDB "..." is an identifier. Raw strings
+        // (R'...') keep backslashes as written, as every DuckDB '...' string does.
+        if let Value::DoubleQuotedString(s)
+        | Value::TripleDoubleQuotedString(s)
+        | Value::TripleSingleQuotedString(s)
+        | Value::SingleQuotedRawStringLiteral(s)
+        | Value::DoubleQuotedRawStringLiteral(s)
+        | Value::TripleSingleQuotedRawStringLiteral(s)
+        | Value::TripleDoubleQuotedRawStringLiteral(s) = &v.value
         {
             v.value = Value::SingleQuotedString(s.clone());
         }
@@ -246,6 +255,38 @@ impl VisitorMut for Rewriter<'_> {
                 for c in &mut ct.columns {
                     c.data_type = custom_type(&c.data_type);
                     c.options.retain(|o| !matches!(o.option, ColumnOption::Options(_)));
+                }
+                // `CREATE TABLE t (a INT64, ...) AS SELECT` (dbt's enforced contracts) names and types the query's
+                // columns by position; DuckDB refuses a column list with AS, so the query casts them instead.
+                // shortcut: constraints and defaults are dropped, until a client relies on them.
+                let listed = !ct.columns.is_empty();
+                if let Some(q) = ct.query.take_if(|_| listed) {
+                    let mut seen = std::collections::HashSet::new();
+                    if let Some(c) = ct.columns.iter().find(|c| !seen.insert(c.name.value.to_lowercase())) {
+                        return ControlFlow::Break(format!("Duplicate column name {} in CREATE TABLE", c.name.value));
+                    }
+                    // Quoted, because DuckDB reserves words BigQuery doesn't (`offset`). The empty UNION ALL branch names
+                    // the columns and makes DuckDB refuse a query with more or fewer of them, as BigQuery does.
+                    let (casts, names): (Vec<String>, Vec<String>) = ct
+                        .columns
+                        .iter()
+                        .map(|c| (quote(&c.name.value), &c.data_type))
+                        .map(|(n, ty)| (format!("CAST({n} AS {ty}) AS {n}"), format!("NULL AS {n}")))
+                        .unzip();
+                    let sql = format!(
+                        "WITH _ctas_query AS (SELECT 1), _ctas AS (SELECT {} WHERE false UNION ALL SELECT * FROM _ctas_query) SELECT {} FROM _ctas",
+                        names.join(", "),
+                        casts.join(", ")
+                    );
+                    let mut query = match Parser::new(&DuckDbDialect).try_with_sql(&sql).and_then(|mut p| p.parse_query()) {
+                        Ok(query) => query,
+                        Err(e) => return ControlFlow::Break(format!("smallquery: bad rewrite `{sql}`: {e}")),
+                    };
+                    // The query goes in as parsed: DuckDbDialect cannot read back everything it prints as.
+                    query.with.as_mut().expect("the template has a WITH").cte_tables[0].query = q;
+                    ct.query = Some(query);
+                    ct.columns.clear();
+                    ct.constraints.clear();
                 }
             }
             Statement::CreateView(v) => v.options = CreateTableOptions::None,
@@ -515,6 +556,11 @@ fn function(name: &str, a: &[String]) -> Result<Option<String>, String> {
         ("DATETIME_DIFF" | "TIMESTAMP_DIFF", 3) => format!("date_sub('{}', {}, {})", part(&a[2]), a[1], a[0]),
         ("DATE_TRUNC", 2) => format!("CAST({} AS DATE)", trunc(&a[0], &a[1])?),
         ("DATETIME_TRUNC" | "TIMESTAMP_TRUNC", 2) => trunc(&a[0], &a[1])?,
+        // https://cloud.google.com/bigquery/docs/reference/standard-sql/net_functions#nethost
+        ("NET.HOST", 1) => format!(
+            r"NULLIF(regexp_extract(trim({}), '^(?:(?:[A-Za-z][A-Za-z0-9+.\-]*:)?//)?(?:[^@/?#]*@)?(\[[^\]]*\]|[^:/?#]*)', 1), '')",
+            a[0]
+        ),
         ("LAST_DAY", 1) => format!("last_day({})", a[0]),
         ("CURRENT_DATE", 0) => "current_date".into(),
         ("CURRENT_TIMESTAMP", 0) => "get_current_timestamp()".into(),
@@ -527,6 +573,8 @@ fn function(name: &str, a: &[String]) -> Result<Option<String>, String> {
         ("UNIX_MILLIS", 1) => format!("epoch_ms({})", a[0]),
         ("UNIX_MICROS", 1) => format!("epoch_us({})", a[0]),
         ("TIMESTAMP_SECONDS", 1) => format!("to_timestamp({})", a[0]),
+        ("TIMESTAMP_MILLIS", 1) => format!("CAST(make_timestamp(({}) * 1000) AS TIMESTAMPTZ)", a[0]),
+        ("TIMESTAMP_MICROS", 1) => format!("CAST(make_timestamp({}) AS TIMESTAMPTZ)", a[0]),
         ("GENERATE_DATE_ARRAY", 2 | 3) => format!(
             "CAST(generate_series(CAST({} AS DATE), CAST({} AS DATE), {}) AS DATE[])",
             a[0],
@@ -547,6 +595,8 @@ fn function(name: &str, a: &[String]) -> Result<Option<String>, String> {
         ("JSON_QUERY_ARRAY" | "JSON_EXTRACT_ARRAY", 1 | 2) => {
             format!("CAST(json_extract({}, {}) AS JSON[])", a[0], arg(1, "'$'"))
         }
+        // shortcut: PARSE_JSON's wide_number_mode argument is ignored; DuckDB keeps numbers as written.
+        ("PARSE_JSON", 1 | 2) => format!("CAST({} AS JSON)", a[0]),
         ("TO_JSON_STRING", 1) => format!("CAST(to_json({}) AS VARCHAR)", a[0]),
         ("REGEXP_CONTAINS", 2) => format!("regexp_matches({}, {})", a[0], a[1]),
         ("GENERATE_UUID", 0) => "CAST(uuid() AS VARCHAR)".into(),
@@ -639,6 +689,97 @@ mod tests {
             t("SELECT item, i FROM e CROSS JOIN UNNEST(e.items) AS item WITH OFFSET AS i"),
             "SELECT item, i FROM e CROSS JOIN (SELECT unnest(e.items) AS \"item\", generate_subscripts(e.items, 1) - 1 AS \"i\") AS \"_unnest_item\""
         );
+    }
+
+    #[test]
+    fn reads_changes_as_a_name() {
+        // BigQuery has no CHANGES clause; sqlparser reads one after any table for Snowflake.
+        assert_eq!(t("SELECT changes.id FROM events changes"), "SELECT changes.id FROM events changes");
+        assert_eq!(
+            t("SELECT c.id FROM events changes CROSS JOIN UNNEST(changes.items) AS c"),
+            "SELECT c.id FROM events changes CROSS JOIN (SELECT unnest(changes.items) AS \"c\") AS \"_unnest_c\""
+        );
+        assert_eq!(t("SELECT changes FROM events"), "SELECT changes FROM events");
+    }
+
+    #[test]
+    fn reads_raw_strings() {
+        assert_eq!(
+            t(r#"SELECT REGEXP_REPLACE(host, R'^www\.', ''), r"a\d", R'''it's''' FROM x"#),
+            r"SELECT REGEXP_REPLACE(host, '^www\.', '') AS f0_, 'a\d' AS f1_, 'it''s' AS f2_ FROM x"
+        );
+    }
+
+    #[test]
+    fn net_host_matches_bigquery() {
+        // The examples in BigQuery's NET.HOST documentation.
+        let db = duckdb::Connection::open_in_memory().unwrap();
+        let host = |url: &str| -> Option<String> {
+            db.query_row(&t(&format!("SELECT NET.HOST('{url}')")), [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(host(""), None);
+        assert_eq!(host("http://abc.xyz").as_deref(), Some("abc.xyz"));
+        assert_eq!(host("//user:password@a.b:80/path?query").as_deref(), Some("a.b"));
+        assert_eq!(host("https://[::1]:80").as_deref(), Some("[::1]"));
+        assert_eq!(host("http://例子.卷筒纸.中国").as_deref(), Some("例子.卷筒纸.中国"));
+        assert_eq!(host("    www.Example.Co.UK    ").as_deref(), Some("www.Example.Co.UK"));
+        assert_eq!(host("mailto:?to=&subject=&body=").as_deref(), Some("mailto"));
+    }
+
+    #[test]
+    fn casts_a_ctas_column_list() {
+        let s = translate("CREATE OR REPLACE TABLE d.t (id INT64 NOT NULL, name STRING) AS (SELECT 1 AS x, 'a' AS y)", &[])
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            s.sql,
+            "CREATE OR REPLACE TABLE d.t AS WITH _ctas_query AS ((SELECT 1 AS x, 'a' AS y)), _ctas AS (SELECT NULL AS \"id\", NULL AS \"name\" WHERE false UNION ALL SELECT * FROM _ctas_query) SELECT CAST(\"id\" AS BIGINT) AS \"id\", CAST(\"name\" AS VARCHAR) AS \"name\" FROM _ctas"
+        );
+        assert_eq!(s.statement_type, "CREATE_TABLE_AS_SELECT");
+        let db = duckdb::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE SCHEMA d").unwrap();
+        db.execute_batch(&s.sql).unwrap();
+        let row: (i64, String) = db.query_row("SELECT id, name FROM d.t", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(row, (1, "a".into()));
+        // A column list longer or shorter than the query's is an error, not a table with columns missing.
+        for sql in ["CREATE TABLE d.u (a INT64) AS SELECT 1, 'x'", "CREATE TABLE d.u (a INT64, b INT64) AS SELECT 1"] {
+            assert!(db.execute_batch(&t(sql)).unwrap_err().to_string().contains("same number of result columns"));
+        }
+        assert!(translate("CREATE TABLE d.u (a INT64, A INT64) AS SELECT 1, 2", &[]).err().unwrap().contains("Duplicate column"));
+        // A table constraint, and a query DuckDbDialect cannot parse back once printed.
+        db.execute_batch(&t(
+            "CREATE TABLE d.w (a INT64, PRIMARY KEY (a) NOT ENFORCED) AS SELECT LAST_VALUE(id IGNORE NULLS) OVER (ORDER BY id) FROM d.t",
+        ))
+        .unwrap();
+        // Names DuckDB reserves and BigQuery doesn't, and a query with its own WITH, ORDER BY and struct column.
+        db.execute_batch(&t(
+            "CREATE TABLE d.v (offset INT64, `my col` DATE, s STRUCT<x INT64>) AS WITH q AS (SELECT 2 AS n UNION ALL SELECT 1) SELECT n, '2026-01-02', STRUCT(n AS x) FROM q ORDER BY n LIMIT 1",
+        ))
+        .unwrap();
+        let row: (i64, String, i64) = db
+            .query_row("SELECT \"offset\", CAST(\"my col\" AS VARCHAR), s.x FROM d.v", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(row, (1, "2026-01-02".into(), 1));
+    }
+
+    #[test]
+    fn reads_epoch_milliseconds_and_microseconds() {
+        let db = duckdb::Connection::open_in_memory().unwrap();
+        let text = |sql: &str| -> String {
+            db.query_row(&format!("SELECT strftime(({}), '%Y-%m-%d %H:%M:%S.%f')", t(sql).trim_start_matches("SELECT ").trim_end_matches(" AS f0_")), [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(text("SELECT TIMESTAMP_MILLIS(1230219000123)"), "2008-12-25 15:30:00.123000");
+        assert_eq!(text("SELECT TIMESTAMP_MICROS(1230219000123456)"), "2008-12-25 15:30:00.123456");
+    }
+
+    #[test]
+    fn parses_json() {
+        assert_eq!(t("SELECT PARSE_JSON('{\"a\": 70}')"), "SELECT CAST('{\"a\": 70}' AS JSON) AS f0_");
+        let db = duckdb::Connection::open_in_memory().unwrap();
+        let sql = t("SELECT JSON_VALUE(PARSE_JSON('{\"a\": 70}'), '$.a')");
+        assert_eq!(db.query_row(&sql, [], |r| r.get::<_, String>(0)).unwrap(), "70");
     }
 
     #[test]
